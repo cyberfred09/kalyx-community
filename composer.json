@@ -1,0 +1,30 @@
+{
+    "name": "cyberfred09/kalyx-community",
+    "description": "KALYX Community: CMS modular en PHP 8.2+, sin frameworks, para MySQL, MariaDB o PostgreSQL. Edición libre de KALYX.",
+    "type": "project",
+    "license": "AGPL-3.0-only",
+    "homepage": "https://github.com/cyberfred09/kalyx-community",
+    "authors": [
+        {
+            "name": "Freddy Puerta",
+            "homepage": "https://github.com/cyberfred09",
+            "role": "Autor"
+        }
+    ],
+    "support": {
+        "issues": "https://github.com/cyberfred09/kalyx-community/issues",
+        "source": "https://github.com/cyberfred09/kalyx-community"
+    },
+    "require": {
+        "php": ">=8.2",
+        "phpmailer/phpmailer": "^7.4"
+    },
+    "config": {
+        "platform": {
+            "php": "8.2.0"
+        },
+        "optimize-autoloader": true,
+        "sort-packages": true,
+        "allow-plugins": {}
+    }
+}

@@ -1,0 +1,16 @@
+/config/app.php
+/config/database.php
+/storage/**
+!/storage/**/
+!/storage/**/.gitkeep
+!/storage/.htaccess
+/vendor/
+/public/media/**
+!/public/media/.htaccess
+!/public/media/.gitkeep
+.env
+*.log
+.DS_Store
+.idea/
+.vscode/
+/dist/

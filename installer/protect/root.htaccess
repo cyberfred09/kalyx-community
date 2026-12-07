@@ -1,0 +1,26 @@
+# KALYX CMS - Protección para instalaciones en subcarpeta / hosting compartido.
+# Si el DocumentRoot apunta a /public este archivo no se usa.
+Options -Indexes -MultiViews
+DirectoryIndex index.php
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Archivos y carpetas ocultos (.git, .env, .htaccess...)
+    RewriteRule (^|/)\. - [F,L]
+
+    # Directorios internos del CMS
+    RewriteRule ^(app|config|database|docs|lang|modules|storage|tests|installer|vendor|scripts|dist|\.github)(/|$) - [F,L]
+
+    # Ficheros raíz que no deben servirse
+    RewriteRule ^(kalyx|composer\.(json|lock)|phpunit\.xml(\.dist)?)$ - [F,L]
+
+    # Todo lo demás se resuelve dentro de /public
+    RewriteCond %{REQUEST_URI} !/public/
+    RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>
+
+# Extensiones sensibles en cualquier subdirectorio
+<FilesMatch "\.(sql|md|lock|log|dist|example|ya?ml|ini|sh|bak|swp)$">
+    Require all denied
+</FilesMatch>

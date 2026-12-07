@@ -1,0 +1,2 @@
+# KALYX: directorio interno, nunca accesible por HTTP
+Require all denied

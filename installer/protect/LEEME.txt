@@ -1,0 +1,5 @@
+Copias visibles de los .htaccess de protección de KALYX (ADR-0037).
+
+Muchos clientes FTP no suben los archivos ocultos (los que empiezan por punto). El Wizard
+repone con estas copias los .htaccess que falten antes de comprobar los requisitos.
+Si cambias un .htaccess del proyecto, actualiza aquí su copia: un test lo verifica.

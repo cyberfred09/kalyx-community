@@ -1,0 +1,42 @@
+/* KALYX · Editor visual · Estilos solo del lienzo (marco sin scripts, ADR-0018). */
+html { scrollbar-width: thin; }
+/* El marco tiene alto fijo: 100vh sería el alto del marco, no el de la página real. */
+.k-page { min-height: 0; }
+/* Spaces vacíos: visibles y con sitio para insertar. */
+.k-empty { min-height: 64px; outline: 1px dashed #94a3b8; outline-offset: -6px;
+  background: repeating-linear-gradient(45deg, transparent 0 8px, rgba(148, 163, 184, .08) 8px 16px); }
+.k-empty::after { content: "Space vacío"; display: grid; place-items: center; min-height: 64px; color: #94a3b8; font: 500 .8rem system-ui, sans-serif; }
+/* Nodos con errores de validación. */
+.k-ed-error { outline: 2px solid #ef4444 !important; outline-offset: -2px; }
+/* Regiones que vienen de una parte: bloqueadas en el editor de la página. */
+[data-k-locked] { position: relative; }
+[data-k-locked]::after { content: ""; position: absolute; inset: 0; background: rgba(15, 23, 42, .06); pointer-events: none; }
+/* Sin transiciones en el lienzo: el marco no ejecuta scripts y las medidas deben ser inmediatas. */
+*, *::before, *::after { transition: none !important; animation: none !important; }
+/* Regiones propias vacías (p. ej. una parte recién creada): con sitio para soltar. */
+.k-region[data-k-node]:not([data-k-locked]):empty { min-height: 96px; outline: 1px dashed #94a3b8; outline-offset: -6px; }
+.k-region[data-k-node]:not([data-k-locked]):empty::after { content: "Región vacía: arrastra aquí un Space o un widget"; display: grid; place-items: center; min-height: 96px; color: #94a3b8; font: 500 .85rem system-ui, sans-serif; }
+/* Editor de partes (E4): el centro representa el contenido de cada página y no se edita. */
+body[data-k-mode="part"] .k-region.k-center[data-k-node] { outline: none; min-height: 180px; background: repeating-linear-gradient(45deg, transparent 0 10px, rgba(148, 163, 184, .10) 10px 20px); }
+body[data-k-mode="part"] .k-region.k-center[data-k-node]:empty::after { content: "Contenido de cada página"; display: grid; place-items: center; min-height: 180px; color: #94a3b8; font: 500 .9rem system-ui, sans-serif; }
+/* Texto en edición directa (ADR-0023). */
+.k-ed-inline { outline: 2px solid #3b82f6 !important; outline-offset: 2px; cursor: text; caret-color: auto; }
+.k-ed-inline:focus { outline-color: #2563eb !important; }
+
+/* Imagen sin archivo elegido (L3a): solo en el lienzo del editor. */
+.k-image-empty { display: grid; place-items: center; min-height: 140px; padding: 1rem; text-align: center;
+  border: 2px dashed #94a3b8; border-radius: 8px; color: #64748b; background: #f8fafc; font: 500 .85rem system-ui, sans-serif; }
+
+/* Incrustados en el lienzo: póster local (el marco del editor no carga terceros). */
+.k-embed-poster { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .3rem;
+  color: #e2e8f0; text-align: center; padding: 1rem; font: 500 .9rem system-ui, sans-serif; background: repeating-linear-gradient(45deg, #0f172a 0 12px, #1e293b 12px 24px); }
+.k-embed-poster strong { font-size: 1.1rem; }
+.k-embed-poster small { color: #94a3b8; }
+.k-align-left { text-align: left; } .k-align-center { text-align: center; }
+.k-align-right { text-align: right; } .k-align-justify { text-align: justify; }
+
+/* Contenido reservado (C12): en el lienzo se ve todo, marcado. */
+[data-k-access] { position: relative; outline: 1px dashed #7c3aed; outline-offset: 2px; }
+[data-k-access]::before { content: "🔒"; position: absolute; top: 2px; right: 2px; z-index: 5; font-size: 12px; line-height: 1;
+  background: #ede9fe; border-radius: 4px; padding: 2px 3px; pointer-events: none; }
+[data-k-access="non_members"]::before { content: "👤"; }

@@ -1,0 +1,44 @@
+Options -Indexes -MultiViews
+
+# Tope del cuerpo de la petición (6 MB = post_max_size de PHP). Apache responde 413
+# antes de que PHP lea el cuerpo: protege la memoria frente a PUT/POST enormes.
+LimitRequestBody 6291456
+
+DirectoryIndex index.php
+
+# Solo el front controller puede ejecutar PHP dentro de /public
+<FilesMatch "\.(php|phtml|phar|php\d)$">
+    Require all denied
+</FilesMatch>
+<Files "index.php">
+    Require all granted
+</Files>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    # API REST (v4): con PHP-FPM o CGI, Apache no pasa la cabecera Authorization a PHP; así llega
+    # como HTTP_AUTHORIZATION (o REDIRECT_HTTP_AUTHORIZATION tras la reescritura).
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^ index.php [L]
+</IfModule>
+
+# Ficheros estáticos (los sirve Apache sin pasar por PHP, así que no reciben las
+# cabeceras de SecurityHeadersMiddleware). nosniff impide que un fichero se
+# interprete con otro tipo MIME; imprescindible antes de admitir subidas (L3).
+<IfModule mod_headers.c>
+    <FilesMatch "\.(css|js|mjs|map|json|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|txt|pdf)$">
+        Header set X-Content-Type-Options "nosniff"
+        Header set Referrer-Policy "strict-origin-when-cross-origin"
+        Header set Permissions-Policy "camera=(), microphone=(), payment=(), usb=()"
+    </FilesMatch>
+    # JS y CSS sin versión en la URL (los módulos ES se importan entre sí por ruta fija):
+    # sin Cache-Control, el navegador decide por heurística cuánto reutilizar su copia y
+    # puede mezclar módulos nuevos y viejos tras una actualización. "no-cache" obliga a
+    # revalidar siempre con ETag/Last-Modified (304 sin cuerpo si no han cambiado).
+    <FilesMatch "\.(css|js|mjs)$">
+        Header set Cache-Control "no-cache"
+    </FilesMatch>
+</IfModule>

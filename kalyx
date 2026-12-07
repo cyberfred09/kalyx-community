@@ -1,0 +1,404 @@
+#!/usr/bin/env php
+<?php
+/**
+ * KALYX CMS - Consola de mantenimiento.
+ *
+ *   php kalyx migrate [--target=VERSION | --all]   Aplica migraciones pendientes y los datos iniciales (idempotentes)
+ *   php kalyx migrate:status                      Estado de cada migración
+ *   php kalyx audit:verify                        Verifica la cadena de hashes del log de auditoría
+ *   php kalyx schedule:run                        Ejecuta las tareas periódicas que tocan (opcional por cron)
+ *   php kalyx site:url [URL]                      Muestra o cambia la dirección del sitio (ADR-0046)
+ *   php kalyx site:https on|off                   Activa o desactiva «Forzar HTTPS»
+ *   php kalyx user:reset-password CORREO          Pone otra contraseña a una cuenta (ADR-0047)
+ *   php kalyx user:2fa-off CORREO                 Desactiva la verificación en dos pasos de una cuenta (ADR-0049)
+ *   php kalyx backup:create [--no-media] [--no-key] [--out=RUTA]   Crea una copia cifrada (ADR-0050)
+ *   php kalyx backup:list                         Copias guardadas en storage/backups
+ *   php kalyx backup:restore ARCHIVO.kxb [--keep-key]   Restaura una copia (antes hace otra del estado actual)
+ */
+declare(strict_types=1);
+
+PHP_SAPI === 'cli' || exit(1);
+
+define('KALYX_ENTRY', true);
+define('KALYX_ROOT', __DIR__);
+
+require KALYX_ROOT . '/app/bootstrap.php';
+
+use Kalyx\Core\Application;
+use Kalyx\Core\Config;
+use Kalyx\Core\Modules\ModuleRegistry;
+use Kalyx\Core\Database\Connection;
+use Kalyx\Core\Database\MigrationRunner;
+use Kalyx\Core\Database\SchemaStatus;
+use Kalyx\Core\Scheduler\Scheduler;
+use Kalyx\Core\Security\AuditTrail;
+use Kalyx\Domain\DatabaseSeeder;
+use Kalyx\Domain\Media\VideoUploadService;
+
+$out = static fn (string $line = '') => fwrite(STDOUT, $line . PHP_EOL);
+$fail = static function (string $message): never {
+    fwrite(STDERR, "\e[31mError:\e[0m {$message}" . PHP_EOL);
+    exit(1);
+};
+
+$app = new Application(KALYX_ROOT);
+$command = $argv[1] ?? 'help';
+$options = [];
+foreach (array_slice($argv, 2) as $arg) {
+    if (preg_match('/^--([a-z\-]+)(?:=(.*))?$/', $arg, $m)) {
+        $options[$m[1]] = $m[2] ?? true;
+    }
+}
+
+$needsInstall = static function () use ($app, $fail): Connection {
+    if (!$app->isInstalled()) {
+        $fail('KALYX no está instalado. Usa el Wizard web (/install).');
+    }
+    return $app->container()->get(Connection::class);
+};
+
+try {
+    switch ($command) {
+        case 'migrate':
+            $db = $needsInstall();
+            $runner = $app->container()->get(MigrationRunner::class);
+            if (($drift = $runner->drift()) !== []) {
+                $fail('Migraciones aplicadas modificadas o eliminadas: ' . implode(', ', array_keys($drift)));
+            }
+            $target = isset($options['all']) ? null : (is_string($options['target'] ?? null) ? $options['target'] : Application::SCHEMA_VERSION);
+            $applied = $runner->migrate($target);
+            $app->container()->get(SchemaStatus::class)->forget();
+            $out($applied === [] ? 'Nada que migrar (objetivo: ' . ($target ?? 'todas') . ').' : 'Aplicadas: ' . implode(', ', $applied));
+            // Los datos iniciales son idempotentes: añaden lo que falte (p. ej. permisos nuevos) sin tocar lo existente.
+            DatabaseSeeder::run($db, (string) $app->container()->get(Config::class)->get('app.name', 'Mi sitio'));
+            $out('Datos iniciales al día.');
+            break;
+
+        case 'migrate:status':
+            $needsInstall();
+            $runner = $app->container()->get(MigrationRunner::class);
+            $applied = $runner->applied();
+            $drift = $runner->drift();
+            foreach ($runner->available() as $version => $file) {
+                $state = match (true) {
+                    isset($drift[$version]) => "\e[31mMODIFICADA\e[0m",
+                    isset($applied[$version]) => "\e[32maplicada\e[0m ",
+                    default => "\e[33mpendiente\e[0m",
+                };
+                $out(sprintf('  %s  %s%s', $state, $version, $version === Application::SCHEMA_VERSION ? '  ← objetivo de esta versión' : ''));
+            }
+            break;
+
+        case 'media:purge-uploads':
+            // Subidas de vídeo abandonadas (filas caducadas y archivos parciales huérfanos). También la ejecuta el planificador (ADR-0034).
+            $needsInstall();
+            $out('Eliminadas: ' . $app->container()->get(VideoUploadService::class)->purgeExpired());
+            break;
+
+        case 'knowledge:sync':
+            // Fuentes automáticas de la base de conocimiento (V3-b2): páginas y catálogo. También la ejecuta el planificador.
+            $needsInstall();
+            foreach ($app->container()->get(\Kalyx\Domain\Knowledge\KnowledgeSources::class)->sync() as $source => $st) {
+                $out("{$source}: {$st['added']} nuevos, {$st['updated']} actualizados, {$st['removed']} borrados, {$st['unchanged']} sin cambios");
+            }
+            break;
+
+        case 'knowledge:embed':
+            // Vectores de la base de conocimiento que faltan (V3-b2). También la ejecuta el planificador.
+            $needsInstall();
+            $r = $app->container()->get(\Kalyx\Domain\Knowledge\KnowledgeEmbeddings::class)->run(100000);
+            $out("Calculados: {$r['done']} · pendientes: {$r['pending']}" . ($r['error'] !== null ? ' · error: ' . $r['error'] : ''));
+            exit($r['error'] !== null ? 1 : 0);
+
+        case 'schedule:run':
+            // Opcional (ADR-0034): con cron cada 15–60 min, el disparo por visitas se desactiva solo.
+            $needsInstall();
+            if (!$app->container()->get(SchemaStatus::class)->isCurrent()) {
+                $fail('La base de datos no está al día: ejecuta php kalyx migrate (o actualiza desde el panel).');
+            }
+            // Una ejecución a mano (con terminal) no cuenta como cron: el disparo por visitas sigue activo.
+            $results = $app->container()->get(Scheduler::class)->run(true, null, !stream_isatty(STDOUT));
+            if ($results === null) {
+                $out('Otra ejecución está en curso.');
+            } elseif ($results === []) {
+                $out('Nada que hacer ahora.');
+            }
+            foreach ($results ?? [] as $name => $r) {
+                $out(sprintf('  %s  %s  %s', $r['status'] === 'ok' ? "\e[32mok\e[0m   " : "\e[31merror\e[0m", $name, $r['message']));
+            }
+            break;
+
+        case 'schedule:status':
+            $needsInstall();
+            $scheduler = $app->container()->get(Scheduler::class);
+            $out($scheduler->cronActive() ? 'Modo: cron (php kalyx schedule:run)' : 'Modo: automático tras las visitas (sin cron)');
+            foreach ($scheduler->status() as $t) {
+                $out(sprintf('  %-18s %-8s última: %-16s próxima: %-16s %s', $t['name'], $t['status'],
+                    $t['last_run'] !== null ? date('Y-m-d H:i', $t['last_run']) : '—',
+                    $t['next_run'] > 0 ? date('Y-m-d H:i', $t['next_run']) : 'ya', $t['message']));
+            }
+            break;
+
+        case 'lang:scan':
+            // Textos del código frente a los catálogos (ADR-0042, T8). No necesita instalación ni BD.
+            $base = new Kalyx\Core\I18n\Translator(KALYX_ROOT);
+            $scanner = new Kalyx\Core\I18n\CatalogScanner(KALYX_ROOT);
+            $only = is_string($options['lang'] ?? null) ? $options['lang'] : null;
+            $bad = 0;
+            foreach ($base->locales() as $code => $name) {
+                if ($code === Kalyx\Core\I18n\Translator::SOURCE || ($only !== null && $only !== $code)) {
+                    continue;
+                }
+                $r = $scanner->report($base->withLocale($code));
+                $out(sprintf('%s (%s): %d de %d textos traducidos · faltan %d · sobran %d', $name, $code, $r['translated'], $r['total'], count($r['missing']), count($r['orphan'])));
+                foreach ($r['missing'] as $key => $files) {
+                    $out('  falta   ' . json_encode(str_replace("\x04", ' ⟵contexto⟵ ', $key), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . '   ' . $files[0]);
+                }
+                foreach ($r['orphan'] as $key) {
+                    $out('  sobra   ' . json_encode($key, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+                }
+                $bad += count($r['missing']) + count($r['orphan']);
+            }
+            exit(isset($options['strict']) && $bad > 0 ? 1 : 0);
+
+        case 'site:url':
+            $needsInstall();
+            $identity = $app->container()->get(\Kalyx\Domain\Site\SiteIdentity::class);
+            $new = $argv[2] ?? null;
+            if ($new === null || str_starts_with($new, '--')) {
+                $from = ['setting' => 'ajustes del panel', 'config' => 'config/app.php', 'none' => 'ninguna'][$identity->source()];
+                $out('Dirección del sitio: ' . ($identity->url() ?? '(sin configurar)') . " · origen: {$from}");
+                break;
+            }
+            try {
+                $r = $identity->change(null, $new, 'cli', '127.0.0.1', 'kalyx-cli');
+            } catch (InvalidArgumentException $e) {
+                $fail($e->getMessage());
+            }
+            $out("\e[32mDirección del sitio:\e[0m {$r['new']}" . ($r['old'] !== null && $r['old'] !== $r['new'] ? " (antes: {$r['old']})" : ''));
+            if ($r['references'] !== []) {
+                $out("\e[33mContenidos con enlaces escritos con la dirección anterior (revísalos en el panel):\e[0m");
+                $labels = ['page' => 'Página', 'part' => 'Parte', 'menu' => 'Menú'];
+                foreach ($r['references'] as $ref) {
+                    $out("  {$labels[$ref['type']]} #{$ref['id']} «{$ref['name']}»");
+                }
+            }
+            break;
+
+        case 'site:https':
+            $needsInstall();
+            $identity = $app->container()->get(\Kalyx\Domain\Site\SiteIdentity::class);
+            $mode = $argv[2] ?? '';
+            if (!in_array($mode, ['on', 'off'], true)) {
+                $out('Forzar HTTPS: ' . ($identity->forceHttps() ? 'activado' : 'desactivado') . ' · dirección: ' . ($identity->url() ?? '(sin configurar)'));
+                $out('Uso: php kalyx site:https on|off');
+                break;
+            }
+            try {
+                $identity->setForceHttps(null, $mode === 'on', null, 'cli', '127.0.0.1', 'kalyx-cli');
+            } catch (InvalidArgumentException $e) {
+                $fail($e->getMessage());
+            }
+            $out($mode === 'on'
+                ? "\e[32mHTTPS forzado.\e[0m Las visitas por http:// van a {$identity->url()}. Desde la consola no se puede probar el certificado: abre esa dirección y comprueba que carga."
+                : "\e[32mHTTPS ya no se fuerza.\e[0m");
+            break;
+
+        case 'user:reset-password':
+            // Rescate sin correo (ADR-0047, D15): la contraseña se pide dos veces sin mostrarla;
+            // nunca como argumento, para que no quede en el historial de la consola.
+            $needsInstall();
+            $email = $argv[2] ?? '';
+            if ($email === '' || str_starts_with($email, '--')) {
+                $fail('Uso: php kalyx user:reset-password CORREO');
+            }
+            $ask = static function (string $prompt) use ($fail): string {
+                fwrite(STDOUT, $prompt);
+                $tty = function_exists('posix_isatty') ? posix_isatty(STDIN) : true;
+                if ($tty) {
+                    shell_exec('stty -echo 2>/dev/null');
+                }
+                $line = fgets(STDIN);
+                if ($tty) {
+                    shell_exec('stty echo 2>/dev/null');
+                }
+                fwrite(STDOUT, PHP_EOL);
+                if ($line === false) {
+                    $fail('No se ha leído ninguna contraseña.');
+                }
+                return rtrim($line, "\r\n");
+            };
+            $password = $ask('Contraseña nueva (no se muestra): ');
+            $confirm = $ask('Repítela: ');
+            try {
+                $app->container()->get(\Kalyx\Domain\User\PasswordReset::class)->resetFromCli($email, $password, $confirm);
+            } catch (\Kalyx\Domain\User\UserManagementException $e) {
+                $fail(implode(' ', $e->errors()));
+            }
+            $out("\e[32mContraseña cambiada.\e[0m Se han cerrado las sesiones abiertas de esa cuenta.");
+            break;
+
+        case 'backup:create':
+            // Copia cifrada (ADR-0050, B5): la frase se pide sin mostrarla o se lee de
+            // KALYX_BACKUP_PASSPHRASE (para cron); nunca de un argumento.
+            $needsInstall();
+            $backups = $app->container()->get(\Kalyx\Domain\Backup\BackupService::class);
+            $passphrase = getenv('KALYX_BACKUP_PASSPHRASE');
+            if (!is_string($passphrase) || $passphrase === '') {
+                $hidden = static function (string $prompt) use ($fail): string {
+                    fwrite(STDOUT, $prompt);
+                    $tty = function_exists('posix_isatty') ? posix_isatty(STDIN) : true;
+                    if ($tty) {
+                        shell_exec('stty -echo 2>/dev/null');
+                    }
+                    $line = fgets(STDIN);
+                    if ($tty) {
+                        shell_exec('stty echo 2>/dev/null');
+                    }
+                    fwrite(STDOUT, PHP_EOL);
+                    if ($line === false) {
+                        $fail('No se ha leído ninguna frase de paso.');
+                    }
+                    return rtrim($line, "\r\n");
+                };
+                $passphrase = $hidden('Frase de paso (no se muestra): ');
+                $confirm = $hidden('Repítela: ');
+            } else {
+                $confirm = $passphrase;
+            }
+            try {
+                $id = $backups->start(null, $passphrase, $confirm, !isset($options['no-media']), !isset($options['no-key']));
+                $r = $backups->step($id, null, '127.0.0.1', 'kalyx-cli');
+            } catch (\Kalyx\Domain\Backup\BackupException $e) {
+                $fail($e->getMessage());
+            }
+            $path = $backups->path((string) $r['name']);
+            if (isset($options['out']) && is_string($options['out']) && $path !== null) {
+                if (!@copy($path, $options['out'])) {
+                    $fail('No se ha podido copiar a ' . $options['out']);
+                }
+                @chmod($options['out'], 0600);
+                $path = $options['out'];
+            }
+            $out("\e[32mCopia creada:\e[0m {$path}");
+            break;
+
+        case 'backup:restore':
+            // Restaurar (ADR-0050, B5–B7): pide la frase sin mostrarla (o KALYX_BACKUP_PASSPHRASE),
+            // enseña el resumen, pide escribir RESTAURAR y antes hace una copia del estado actual.
+            $db = $needsInstall();
+            $file = $argv[2] ?? '';
+            if ($file === '' || str_starts_with($file, '--') || !is_file($file)) {
+                $fail('Uso: php kalyx backup:restore ARCHIVO.kxb [--keep-key]');
+            }
+            $passphrase = getenv('KALYX_BACKUP_PASSPHRASE');
+            if (!is_string($passphrase) || $passphrase === '') {
+                fwrite(STDOUT, 'Frase de paso de la copia (no se muestra): ');
+                $tty = function_exists('posix_isatty') ? posix_isatty(STDIN) : true;
+                if ($tty) {
+                    shell_exec('stty -echo 2>/dev/null');
+                }
+                $passphrase = rtrim((string) fgets(STDIN), "\r\n");
+                if ($tty) {
+                    shell_exec('stty echo 2>/dev/null');
+                }
+                fwrite(STDOUT, PHP_EOL);
+            }
+            $restorer = new \Kalyx\Domain\Backup\BackupRestorer(KALYX_ROOT, $db);
+            try {
+                $info = $restorer->inspect($file, $passphrase);
+            } catch (\Kalyx\Domain\Backup\BackupException $e) {
+                $fail($e->getMessage());
+            }
+            $m = $info['manifest'];
+            $out(sprintf('Copia de «%s» (%s), KALYX %s, %s: %d páginas, %d usuarios, %d archivos%s.', (string) ($m['site_name'] ?? ''), (string) ($m['created_at'] ?? ''),
+                (string) ($m['kalyx_version'] ?? ''), (string) ($m['engine'] ?? ''), (int) ($m['tables']['pages'] ?? 0), (int) ($m['tables']['users'] ?? 0), (int) ($m['files'] ?? 0), $info['has_key'] ? ', con clave' : ''));
+            $out("\e[33mSe sustituirá TODO el contenido, los ajustes y las cuentas de este sitio.\e[0m Escribe RESTAURAR para continuar:");
+            if (trim((string) fgets(STDIN)) !== 'RESTAURAR') {
+                $fail('Cancelado: no se ha tocado nada.');
+            }
+            $backups = $app->container()->get(\Kalyx\Domain\Backup\BackupService::class);
+            try {
+                $safety = $backups->step($backups->start(null, $passphrase, $passphrase, true, true, true), null, '127.0.0.1', 'kalyx-cli')['name'];
+                $out("Copia del estado actual: {$safety}");
+                $result = $restorer->restore($file, $passphrase, (string) $app->container()->get(Config::class)->get('app.key', ''), !isset($options['keep-key']), 'cli', 'cli', '127.0.0.1', 'kalyx-cli');
+            } catch (\Kalyx\Domain\Backup\BackupException $e) {
+                $fail($e->getMessage() . (isset($safety) ? " Si el sitio ha quedado mal, restaura {$safety}." : ''));
+            }
+            if ($result['app_key'] !== null) {
+                \Kalyx\Core\ConfigFile::update(KALYX_ROOT, 'app', ['key' => $result['app_key']]);
+                $out('Clave de la aplicación: la de la copia (config/app.php actualizado).');
+            }
+            $backups->rememberRestore($result, (string) $safety);
+            $out("\e[32mCopia restaurada:\e[0m {$result['tables']} tablas, {$result['files']} archivos. Cadena de auditoría: " . ($result['audit_ok'] ? 'íntegra' : 'ROTA (venía así en la copia)') . '.');
+            if ($result['unreadable'] !== []) {
+                $out("\e[33mVuelve a escribir en el panel:\e[0m " . implode(', ', $result['unreadable']));
+            }
+            if ($result['mfa_reset'] > 0) {
+                $out("\e[33mVerificación en dos pasos desactivada en {$result['mfa_reset']} cuentas\e[0m (su clave no se podía leer).");
+            }
+            break;
+
+        case 'backup:list':
+            $needsInstall();
+            foreach ($app->container()->get(\Kalyx\Domain\Backup\BackupService::class)->list() as $b) {
+                $out(sprintf('%s  %8.1f MB  %s%s  %s', $b['name'], ((int) $b['size']) / 1048576, !empty($b['media']) ? 'medios ' : '', !empty($b['key']) ? 'clave' : '', (string) ($b['actor_email'] ?? '')));
+            }
+            break;
+
+        case 'user:2fa-off':
+            // Rescate (ADR-0049, F6): para el último administrador sin su móvil.
+            $needsInstall();
+            $email = $argv[2] ?? '';
+            if ($email === '' || str_starts_with($email, '--')) {
+                $fail('Uso: php kalyx user:2fa-off CORREO');
+            }
+            $target = $app->container()->get(\Kalyx\Domain\User\UserRepository::class)->findByEmail($email);
+            if ($target === null) {
+                $fail('No hay ninguna cuenta con ese correo.');
+            }
+            try {
+                $app->container()->get(\Kalyx\Domain\User\TwoFactor::class)->reset(null, (int) $target['id'], 'cli', '127.0.0.1', 'kalyx-cli');
+            } catch (\Kalyx\Domain\User\UserManagementException $e) {
+                $fail(implode(' ', $e->errors()));
+            }
+            $out("\e[32mVerificación en dos pasos desactivada.\e[0m La cuenta puede volver a activarla desde «Mi perfil».");
+            break;
+
+        case 'audit:verify':
+            $broken = (new AuditTrail($needsInstall()))->verify();
+            $broken === null ? $out("\e[32mCadena de auditoría íntegra.\e[0m") : $fail("Cadena rota en audit_logs.id = {$broken}");
+            break;
+
+        default:
+            // Comandos de los módulos (ADR-0031), p. ej. forms:purge.
+            $moduleCommands = $app->container()->get(ModuleRegistry::class)->commands();
+            if (isset($moduleCommands[$command])) {
+                $needsInstall();
+                exit((int) $moduleCommands[$command][1]($app->container(), $options, $out));
+            }
+            $out('KALYX CMS ' . Application::VERSION . ' · consola');
+            $out();
+            $out('  migrate [--target=VERSION|--all]   Aplica migraciones (por defecto hasta ' . Application::SCHEMA_VERSION . ')');
+            $out('  migrate:status                    Estado de las migraciones');
+            $out('  audit:verify                      Verifica la integridad del log de auditoría');
+            $out('  lang:scan [--lang=en] [--strict]  Textos sin traducir o sobrantes en cada idioma');
+            $out('  schedule:run                      Ejecuta las tareas periódicas que tocan (opcional por cron)');
+            $out('  schedule:status                   Estado de las tareas periódicas');
+            $out('  media:purge-uploads               Borra ya las subidas de vídeo abandonadas');
+            $out('  knowledge:sync                    Actualiza ya la base de conocimiento con las páginas y el catálogo');
+            $out('  knowledge:embed                   Calcula ya los vectores (búsqueda por significado) que faltan');
+            $out('  site:url [URL]                    Muestra o cambia la dirección del sitio');
+            $out('  site:https on|off                 Activa o desactiva «Forzar HTTPS»');
+            $out('  user:reset-password CORREO        Pone otra contraseña a una cuenta (la pide sin mostrarla)');
+            $out('  user:2fa-off CORREO               Desactiva la verificación en dos pasos de una cuenta');
+            $out('  backup:create [--no-media] [--no-key] [--out=RUTA]  Crea una copia cifrada');
+            $out('  backup:list                       Copias guardadas');
+            $out('  backup:restore ARCHIVO [--keep-key]  Restaura una copia (antes guarda el estado actual)');
+            foreach ($moduleCommands as $name => [$description]) {
+                $out(sprintf('  %-33s %s', $name, $description));
+            }
+    }
+} catch (Throwable $e) {
+    $fail($e->getMessage());
+}

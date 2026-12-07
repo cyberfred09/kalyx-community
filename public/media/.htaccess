@@ -1,0 +1,54 @@
+# KALYX · Medios públicos (ADR-0025). Aquí solo hay archivos generados por KALYX
+# (imágenes re-codificadas, GIF reescritos, vídeos y documentos validados). Defensa en profundidad:
+# nada se ejecuta y solo se sirven las extensiones de la lista blanca.
+Options -Indexes -ExecCGI -Includes -MultiViews
+DirectoryIndex disabled
+
+# Sin intérpretes: aunque llegara un .php, Apache lo serviría como texto (y además se deniega).
+<IfModule mod_mime.c>
+    RemoveHandler .php .phtml .phar .php3 .php4 .php5 .php7 .php8 .pht .cgi .pl .py .sh .shtml
+    RemoveType .php .phtml .phar .php3 .php4 .php5 .php7 .php8 .pht
+</IfModule>
+<IfModule mod_php.c>
+    php_flag engine off
+</IfModule>
+SetHandler none
+
+Require all denied
+<FilesMatch "^[a-z0-9][a-z0-9-]*\.(webp|gif|mp4|webm|pdf|docx|xlsx|pptx|odt|ods|odp|csv|txt)$">
+    Require all granted
+</FilesMatch>
+
+# Documentos (V3-b2): tipo fijo, sin depender de la configuración del servidor.
+<IfModule mod_mime.c>
+    AddType application/pdf .pdf
+    AddType application/vnd.openxmlformats-officedocument.wordprocessingml.document .docx
+    AddType application/vnd.openxmlformats-officedocument.spreadsheetml.sheet .xlsx
+    AddType application/vnd.openxmlformats-officedocument.presentationml.presentation .pptx
+    AddType application/vnd.oasis.opendocument.text .odt
+    AddType application/vnd.oasis.opendocument.spreadsheet .ods
+    AddType application/vnd.oasis.opendocument.presentation .odp
+    AddType "text/csv; charset=utf-8" .csv
+    AddType "text/plain; charset=utf-8" .txt
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header set X-Content-Type-Options "nosniff"
+    Header set Content-Security-Policy "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+    Header set Cross-Origin-Resource-Policy "same-origin"
+    # El nombre cambia si cambia el contenido: caché larga.
+    Header set Cache-Control "public, max-age=31536000, immutable"
+</IfModule>
+
+<IfModule mod_headers.c>
+    # Los PDF se abren en el visor del navegador. Sin «sandbox»: Chrome no muestra el PDF en un
+    # documento aislado. Su JavaScript, si lo tiene, lo ejecuta el visor aislado del sitio.
+    <FilesMatch "\.pdf$">
+        Header unset Content-Security-Policy
+        Header set Content-Disposition "inline"
+    </FilesMatch>
+    # El resto de documentos se descargan, nunca se muestran como página del sitio.
+    <FilesMatch "\.(docx|xlsx|pptx|odt|ods|odp|csv|txt)$">
+        Header set Content-Disposition "attachment"
+    </FilesMatch>
+</IfModule>
